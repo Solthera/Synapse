@@ -314,8 +314,16 @@ void AfeAudioEngine::Feed(std::vector<int16_t>&& data) {
     }
     input_buffer_.insert(input_buffer_.end(), data.begin(), data.end());
     size_t chunk_size = afe_iface_->get_feed_chunksize(afe_data_) * codec_->input_channels();
+    static uint32_t feed_count = 0;
+
     while (input_buffer_.size() >= chunk_size) {
         afe_iface_->feed(afe_data_, input_buffer_.data());
+
+        if (++feed_count % 32 == 0) {
+            ESP_LOGI("WAKE_DEBUG", "AFE receiving audio | Frames=%lu | Chunk=%u",
+                     (unsigned long)feed_count, (unsigned int)chunk_size);
+        }
+
         input_buffer_.erase(input_buffer_.begin(), input_buffer_.begin() + chunk_size);
     }
 }
@@ -479,8 +487,12 @@ void AfeAudioEngine::ApplyAfeControls() {
     if (wake_detector_ == WakeDetector::kEspWakeNet) {
         if (bits & kWakeWordEnabled) {
             afe_iface_->enable_wakenet(afe_data_);
+
+            ESP_LOGI("WAKE_DEBUG", "WakeNet ENABLED");
         } else {
             afe_iface_->disable_wakenet(afe_data_);
+
+            ESP_LOGI("WAKE_DEBUG", "WakeNet DISABLED");
         }
     }
     if (codec_->input_reference()) {
@@ -556,9 +568,19 @@ void AfeAudioEngine::HandleWakeWordResult(const afe_fetch_result_t* result) {
 #if CONFIG_SEND_WAKE_WORD_DATA
     wake_word_audio_cache_.Store(result->data, result->data_size / sizeof(int16_t));
 #endif
+    static uint32_t fetch_count = 0;
+
+    if (++fetch_count % 32 == 0 || result->wakeup_state == WAKENET_DETECTED) {
+        ESP_LOGI("WAKE_DEBUG", "Fetch=%lu | WakeState=%d | VAD=%d | ModelIndex=%d",
+                 (unsigned long)fetch_count, (int)result->wakeup_state, (int)result->vad_state,
+                 (int)result->wakenet_model_index);
+    }
+
     if (result->wakeup_state != WAKENET_DETECTED) {
         return;
     }
+
+    ESP_LOGI("WAKE_DEBUG", "WAKE WORD DETECTED!");
 
     int model_index = result->wakenet_model_index - 1;
     if (model_index < 0 || model_index >= static_cast<int>(wake_words_.size())) {

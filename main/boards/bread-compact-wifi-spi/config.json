@@ -1,0 +1,13 @@
+{
+    "type": "bread-compact-wifi-spi",
+    "target": "esp32s3",
+    "builds": [
+        {
+            "name": "bread-compact-wifi-spi-128x64",
+            "sdkconfig_append": [
+                "CONFIG_BOARD_TYPE_BREAD_COMPACT_WIFI_SPI=y",
+                "CONFIG_OLED_SSD1306_128X64=y"
+            ]
+        }
+    ]
+}
