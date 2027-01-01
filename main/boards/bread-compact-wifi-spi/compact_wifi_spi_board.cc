@@ -6,6 +6,7 @@
 #include "display/oled_display.h"
 #include "lamp_controller.h"
 #include "led/single_led.h"
+#include "mcp_server.h"
 #include "power_save_timer.h"
 #include "wifi_board.h"
 
@@ -24,6 +25,8 @@ private:
 
     Display* display_ = nullptr;
     PowerSaveTimer* power_save_timer_ = nullptr;
+
+    static constexpr char kMusicUrl[] = "http://192.168.100.34:8086/test.ogg";
 
     Button boot_button_;
     Button touch_button_;
@@ -147,6 +150,17 @@ private:
 
         touch_button_.OnPressUp([this]() { Application::GetInstance().StopListening(); });
 
+        boot_button_.OnLongPress([]() {
+            auto& app = Application::GetInstance();
+            app.Schedule([&app]() {
+                if (app.HasLocalMusic()) {
+                    app.StopLocalMusic();
+                } else if (app.GetDeviceState() == kDeviceStateIdle) {
+                    app.PlayLocalMusic(kMusicUrl, false);
+                }
+            });
+        });
+
         ESP_LOGI(TAG, "Buttons initialized");
     }
 
@@ -154,7 +168,66 @@ private:
     // MCP TOOLS
     // ==========================================
 
-    void InitializeTools() { static LampController lamp(LAMP_GPIO); }
+    void InitializeTools() {
+        static LampController lamp(LAMP_GPIO);
+
+        static constexpr char kLocalMusicUrl[] = "http://192.168.100.34:8086/test.ogg";
+
+        auto& mcp = McpServer::GetInstance();
+
+        // ==========================================
+        // MUSIC PLAY
+        // ==========================================
+
+        mcp.AddTool("self.music.play",
+                    "Play the configured local music track on Jarvis. "
+                    "Use this tool when the user requests local music. "
+                    "Playback begins after the spoken acknowledgement "
+                    "has finished. If the result is pending, provide "
+                    "a short spoken acknowledgement and end the response.",
+                    PropertyList(), [](const PropertyList&) -> ToolResult {
+                        auto& app = Application::GetInstance();
+
+                        auto result = app.PlayLocalMusic(kLocalMusicUrl, true);
+
+                        ESP_LOGI(TAG, "MCP music play: %s", result.c_str());
+
+                        return ReturnValue{result};
+                    });
+
+        // ==========================================
+        // MUSIC STOP
+        // ==========================================
+
+        mcp.AddTool("self.music.stop",
+                    "Stop local music playback or cancel a pending "
+                    "local music request.",
+                    PropertyList(), [](const PropertyList&) -> ToolResult {
+                        auto result = Application::GetInstance().StopLocalMusic();
+
+                        ESP_LOGI(TAG, "MCP music stop: %s", result.c_str());
+
+                        return ReturnValue{result};
+                    });
+
+        // ==========================================
+        // MUSIC STATUS
+        // ==========================================
+
+        mcp.AddTool("self.music.status",
+                    "Get the actual local music playback status, "
+                    "including pending, starting, active, stopping, "
+                    "idle, or failed.",
+                    PropertyList(), [](const PropertyList&) -> ToolResult {
+                        auto result = Application::GetInstance().LocalMusicStatus();
+
+                        ESP_LOGI(TAG, "MCP music status: %s", result.c_str());
+
+                        return ReturnValue{result};
+                    });
+
+        ESP_LOGI(TAG, "Local music MCP tools registered");
+    }
 
 public:
     // ==========================================

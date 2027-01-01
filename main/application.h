@@ -7,12 +7,13 @@
 #include <esp_timer.h>
 
 #include <atomic>
-#include <string>
-#include <mutex>
-#include <deque>
-#include <memory>
-#include <functional>
 #include <cstdint>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
 #include <vector>
 
 #include "protocol.h"
@@ -133,6 +134,12 @@ public:
      */
     void ResetProtocol();
 
+    // Main task only. The board supplies a fixed URL with static lifetime.
+    std::string PlayLocalMusic(const char* track_url, bool voice_request);
+    std::string StopLocalMusic();
+    std::string LocalMusicStatus() const;
+    bool HasLocalMusic() const { return MusicPending() || music_playback_id_ != 0; }
+
 private:
     Application();
     ~Application();
@@ -156,6 +163,22 @@ private:
     AudioService audio_service_;
     NotifyPlayer notify_player_;
     uint32_t notification_playback_id_ = 0;
+    enum class MusicWait { None, ReplyStart, ReplyStop, Drain, ChannelClose };
+    std::atomic<MusicWait> music_wait_{MusicWait::None};  // Read by the power-save timer too
+    bool MusicPending() const { return music_wait_ != MusicWait::None; }
+    const char* music_url_ = nullptr;
+    const char* music_result_ = "idle";
+    uint32_t music_playback_id_ = 0;
+    uint32_t music_stopped_id_ = 0;
+    std::optional<uint32_t> music_last_position_;
+    int64_t music_deadline_us_ = 0;
+    std::atomic<bool> network_available_{false};
+    std::atomic<uint32_t> channel_epoch_{0};
+    std::atomic<bool> music_closed_channel_{false};
+
+    void AdvanceLocalMusic();
+    void ClearPendingMusic(const char* result);
+    bool MusicHoldsListening() const;
     std::unique_ptr<Ota> ota_;
 
     std::function<void(const std::string&)> mcp_broadcast_callback_;
@@ -210,8 +233,8 @@ private:
     void ConfigureWakeWordForListening();
     void ShowStartupWakeWordHint();
     void HideStartupWakeWordHint();
-    void StartNotification(std::string audio_url, std::vector<NotifySubtitle> subtitles);
-    void StopNotification();
+    uint32_t StartNotification(std::string audio_url, std::vector<NotifySubtitle> subtitles);
+    void StopNotification(const char* music_result = "idle: stopped");
     void HandleNotificationFinished(uint32_t playback_id, bool success);
 
     // Activation task (runs in background)

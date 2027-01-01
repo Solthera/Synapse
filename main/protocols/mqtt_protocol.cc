@@ -141,14 +141,17 @@ bool MqttProtocol::StartMqttClient(bool report_error) {
             auto session_id = cJSON_GetObjectItem(root, "session_id");
             ESP_LOGI(TAG, "Received goodbye message, session_id: %s",
                      cJSON_IsString(session_id) ? session_id->valuestring : "null");
-            if (cJSON_IsString(session_id) && session_id_ == session_id->valuestring) {
+            if (cJSON_IsString(session_id)) {
                 auto alive = alive_;  // Capture alive flag
-                Application::GetInstance().Schedule([this, alive]() {
-                    if (*alive) {
-                        // Server initiated goodbye, don't send goodbye back to avoid ping-pong
-                        CloseAudioChannel(false);
-                    }
-                });
+                Application::GetInstance().Schedule(
+                    [this, alive, id = std::string(session_id->valuestring)]() {
+                        // Recheck on the main task: a wake can open another session before
+                        // dispatch.
+                        if (*alive && session_id_ == id) {
+                            // Server initiated goodbye, don't send goodbye back to avoid ping-pong
+                            CloseAudioChannel(false);
+                        }
+                    });
             }
         } else if (on_incoming_json_ != nullptr) {
             on_incoming_json_(root);

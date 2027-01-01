@@ -1,4 +1,4 @@
-"""Verify AudioService::~AudioService() stops and deletes audio_power_timer_ before event_group_."""
+"""Check audio service teardown and decoder queue ownership."""
 import importlib.util
 from pathlib import Path
 import shutil
@@ -95,6 +95,50 @@ int main() {
         code = code.replace('@dtor', dtor)
         self.compile_and_run(code)
 
+    def test_cancelled_worker_cannot_enqueue_after_decoder_reset(self):
+        cc = (ROOT / 'main/audio/audio_service.cc').read_text(encoding='utf8')
+        code = r"""
+#include <atomic>
+#include <cassert>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <optional>
+struct AudioStreamPacket {};
+using Packet = std::unique_ptr<AudioStreamPacket>;
+constexpr size_t MAX_DECODE_PACKETS_IN_QUEUE = 1;
+struct AudioService {
+    std::mutex audio_queue_mutex_;
+    std::condition_variable audio_queue_cv_;
+    uint32_t playback_generation_ = 10;
+    std::atomic<bool> service_stopped_{false};
+    std::deque<Packet> audio_decode_queue_;
+    bool playback_drained_notified_ = true;
+    uint32_t PlaybackGeneration();
+    bool PushPacketToDecodeQueue(Packet, bool, std::optional<uint32_t> = std::nullopt);
+};
+@generation
+@push
+int main() {
+    AudioService audio;
+    const auto old = audio.PlaybackGeneration();
+    // The worker passed IsCancelled(), then StopNotification reset the decoder
+    // before the worker acquired the queue mutex. Even an empty queue is unsafe.
+    ++audio.playback_generation_;
+    assert(!audio.PushPacketToDecodeQueue(std::make_unique<AudioStreamPacket>(), true, old));
+    assert(audio.audio_decode_queue_.empty() && audio.playback_drained_notified_);
+    assert(audio.PushPacketToDecodeQueue(std::make_unique<AudioStreamPacket>(), false));
+    // A full queue already belongs to the next session. Never block on it.
+    assert(!audio.PushPacketToDecodeQueue(std::make_unique<AudioStreamPacket>(), true, old));
+    assert(audio.audio_decode_queue_.size() == 1);
+}
+"""
+        code = code.replace('@generation', block(cc, 'uint32_t AudioService::PlaybackGeneration'))
+        code = code.replace('@push', block(cc, 'bool AudioService::PushPacketToDecodeQueue'))
+        self.compile_and_run(code)
+
     def compile_and_run(self, code):
         if not shutil.which('c++') and not importlib.util.find_spec('ziglang'):
             self.skipTest('requires c++ or ziglang')
@@ -104,7 +148,7 @@ int main() {
             exe = src.with_suffix('.exe')
             src.write_text(code, encoding='utf8')
             subprocess.run([*compiler, '-std=c++17', str(src), '-o', str(exe)], check=True)
-            subprocess.run([str(exe)], check=True)
+            subprocess.run([str(exe)], check=True, timeout=10)
 
 
 if __name__ == '__main__':

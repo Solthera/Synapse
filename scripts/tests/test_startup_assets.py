@@ -173,6 +173,7 @@ class StartupAssetsTests(unittest.TestCase):
                 StateMachine state_machine_;
                 int event_group_ = 0, clock_timer_handle_ = 0;
                 bool assets_version_checked_ = false;
+                bool network_available_ = false;
                 void Initialize();
                 void CheckAssetsVersion();
                 DeviceState GetDeviceState() const { return kDeviceStateStarting; }

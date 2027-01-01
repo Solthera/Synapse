@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -31,7 +32,8 @@ public:
     void OnPlaybackProgress(uint32_t playback_id, uint32_t media_position_ms);
     void OnPlaybackDrained();
     bool IsActive(uint32_t playback_id = 0) const;
-    bool IsBusy() const;
+    bool IsBusy(uint32_t playback_id = 0) const;
+    std::optional<uint32_t> OutputPosition(uint32_t playback_id) const;
 
 private:
     AudioService& audio_service_;
@@ -42,6 +44,7 @@ private:
     SubtitleCallback subtitle_callback_;
     FinishedCallback finished_callback_;
     TaskHandle_t task_handle_ = nullptr;
+    uint32_t decode_generation_ = 0;
     uint32_t playback_id_ = 0;
     uint32_t last_playback_position_ms_ = 0;
     uint32_t underrun_count_ = 0;
@@ -50,6 +53,7 @@ private:
     bool worker_running_ = false;
     bool cancelled_ = false;
     bool http_finished_ = false;
+    bool output_started_ = false;
     bool stream_started_ = false;
     bool playback_drained_ = false;
     bool completion_reported_ = false;

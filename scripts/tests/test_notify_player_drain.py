@@ -39,7 +39,9 @@ class NotifyPlayerDrainTest(unittest.TestCase):
 
 struct AudioService {
     bool idle = false;
+    bool output_drained = false;
     bool IsPlaybackIdle() const { return idle; }
+    bool IsPlaybackOutputDrained() const { return output_drained; }
 };
 
 struct NotifyPlayer {
@@ -90,8 +92,11 @@ int main() {
     assert(finished_calls == 0);
     assert(player.underrun_count_ == 0);
 
-    // 2. Once playback actually drains (audio.idle == true), completion fires once.
+    // The final PCM write can return while the TX DMA still owns samples.
     audio.idle = true;
+    player.OnPlaybackDrained();
+    assert(player.active_ && !player.playback_drained_ && finished_calls == 0);
+    audio.output_drained = true;
     player.OnPlaybackDrained();
     assert(!player.active_);
     assert(player.playback_drained_);

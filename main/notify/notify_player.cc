@@ -49,6 +49,7 @@ bool NotifyPlayer::Start(std::string audio_url, std::vector<NotifySubtitle> subt
         displayed_text_.clear();
         subtitle_callback_ = std::move(subtitle_callback);
         finished_callback_ = std::move(finished_callback);
+        decode_generation_ = audio_service_.PlaybackGeneration();
         playback_id_ = playback_id;
         last_playback_position_ms_ = 0;
         underrun_count_ = 0;
@@ -57,6 +58,7 @@ bool NotifyPlayer::Start(std::string audio_url, std::vector<NotifySubtitle> subt
         worker_running_ = true;
         cancelled_ = false;
         http_finished_ = false;
+        output_started_ = false;
         stream_started_ = false;
         playback_drained_ = false;
         completion_reported_ = false;
@@ -90,9 +92,17 @@ bool NotifyPlayer::IsActive(uint32_t playback_id) const {
     return active_ && (playback_id == 0 || playback_id == playback_id_);
 }
 
-bool NotifyPlayer::IsBusy() const {
+bool NotifyPlayer::IsBusy(uint32_t playback_id) const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return active_ || worker_running_;
+    return (active_ || worker_running_) && (playback_id == 0 || playback_id == playback_id_);
+}
+
+std::optional<uint32_t> NotifyPlayer::OutputPosition(uint32_t playback_id) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (playback_id != playback_id_ || !output_started_) {
+        return std::nullopt;
+    }
+    return last_playback_position_ms_;
 }
 
 bool NotifyPlayer::IsCancelled(uint32_t playback_id) const {
@@ -109,6 +119,7 @@ void NotifyPlayer::OnPlaybackProgress(uint32_t playback_id, uint32_t media_posit
         if (!active_ || playback_id != playback_id_) {
             return;
         }
+        output_started_ = true;
         last_playback_position_ms_ = media_position_ms;
         while (next_subtitle_index_ < subtitles_.size() &&
                subtitles_[next_subtitle_index_].start_ms <= media_position_ms) {
@@ -144,7 +155,8 @@ void NotifyPlayer::OnPlaybackDrained() {
     uint32_t media_position_ms = 0;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (!active_ || !audio_service_.IsPlaybackIdle()) {
+        if (!active_ || !audio_service_.IsPlaybackIdle() ||
+            !audio_service_.IsPlaybackOutputDrained()) {
             return;
         }
         playback_drained_ = true;
@@ -217,7 +229,8 @@ void NotifyPlayer::WorkerTask() {
                             playback_drained_ = false;
                         }
 
-                        if (!audio_service_.PushPacketToDecodeQueue(std::move(packet), true)) {
+                        if (!audio_service_.PushPacketToDecodeQueue(std::move(packet), true,
+                                                                    decode_generation_)) {
                             packet_error = true;
                             return;
                         }
@@ -276,7 +289,8 @@ void NotifyPlayer::WorkerTask() {
                 callback = CompleteLocked(completed_playback_id);
             } else {
                 http_finished_ = true;
-                if (playback_drained_ && audio_service_.IsPlaybackIdle()) {
+                if (playback_drained_ && audio_service_.IsPlaybackIdle() &&
+                    audio_service_.IsPlaybackOutputDrained()) {
                     callback = CompleteLocked(completed_playback_id);
                     report_success = true;
                 }

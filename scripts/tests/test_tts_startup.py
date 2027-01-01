@@ -29,8 +29,16 @@ class TtsStartupTest(unittest.TestCase):
         cc = (ROOT / 'main/application.cc').read_text(encoding='utf8')
         header = (ROOT / 'main/application.h').read_text(encoding='utf8')
         code = r"""
-#include <mutex>
 #include <cstdint>
+#include <mutex>
+#include <atomic>
+#include <optional>
+constexpr int64_t kMusicRequestTimeoutUs = 30000000;
+constexpr int64_t kMusicProgressTimeoutUs = 15000000;
+static int64_t now_us = 0;
+int64_t esp_timer_get_time(){return now_us;}
+constexpr int MAIN_EVENT_STATE_CHANGED = 1;
+void xEventGroupSetBits(int& bits, int mask){bits |= mask;}
 #include <cstring>
 #include <string>
 #include <memory>
@@ -52,25 +60,63 @@ const cJSON* cJSON_GetObjectItem(const cJSON* s, const char* k){
     return strcmp(k,"type")==0 ? &type : s;
 }
 namespace Lang::Sounds { constexpr int OGG_POPUP=0; }
+enum class PowerSaveLevel { LOW_POWER };
+struct Board {
+    static Board& GetInstance(){static Board board; return board;}
+    Board* GetDisplay(){return this;}
+    void SetChatMessage(const char*,const char*){}
+    void SetPowerSaveLevel(PowerSaveLevel){}
+};
 struct Protocol {
     int listen_requests=0;
     void SendStartListening(int){++listen_requests;}
     std::function<void(Packet)> audio;
     void OnIncomingAudio(std::function<void(Packet)> fn){audio=fn;}
-    bool IsAudioChannelOpened(){return false;}
-    void CloseAudioChannel(){}
+    std::function<void()> closed;
+    void OnAudioChannelClosed(std::function<void()> fn){closed=fn;}
+    bool open=false;
+    int closes=0;
+    bool IsAudioChannelOpened(){return open;}
+    void CloseAudioChannel(){open=false; ++closes; if(closed) closed();}
     void send(int n){audio(std::make_unique<AudioStreamPacket>(AudioStreamPacket{n}));}
 } proto;
-enum { kDeviceStateListening, kDeviceStateSpeaking, kDeviceStateIdle, kDeviceStateNotifying };
+enum { kDeviceStateListening, kDeviceStateSpeaking, kDeviceStateIdle, kDeviceStateNotifying, kDeviceStateConnecting };
 enum { kListeningModeAutoStop, kListeningModeManualStop, kListeningModeRealtime };
 struct Application {
     std::shared_ptr<Protocol> protocol_{&proto, [](Protocol*){}};
     bool pending_listening_start_=false, play_popup_on_listening_=false;
     void StartListeningAudio();
     void ConfigureWakeWordForListening(){}
-    void StopNotification(){}
+    int event_group_ = 0;
+    @music_members
+    uint32_t notification_playback_id_=0;
+    bool HasLocalMusic() const {return MusicPending() || music_playback_id_;}
+    std::string PlayLocalMusic(const char*, bool);
+    std::string StopLocalMusic();
+    std::string LocalMusicStatus() const;
+    void HandleNotificationFinished(uint32_t, bool);
+    struct Player {
+        bool busy=false, output=false, worker_running=false;
+        uint32_t id=0;
+        void Stop(){busy=false;}
+        bool IsBusy(uint32_t query=0) const {
+            return (busy || worker_running) && (!query || query==id);
+        }
+        std::optional<uint32_t> OutputPosition(uint32_t query) const {
+            if (query==id && output) return 0;
+            return std::nullopt;
+        }
+    } notify_player_;
+    uint32_t StartNotification(const char*, std::initializer_list<int>){
+        assert(device_state_==kDeviceStateIdle && !proto.open);
+        assert(audio_service_.IsPlaybackIdle() && audio_service_.IsPlaybackOutputDrained());
+        notify_player_={true,false,false,++notification_playback_id_};
+        device_state_=kDeviceStateNotifying;
+        return notification_playback_id_;
+    }
+    void StopNotification(const char* music_result="idle: stopped");
     void ResetProtocol();
-    void listening_event(){ @listening }
+    void listening_event(){ if(MusicHoldsListening()) return; @listening }
     void playback_drained(){ @drained }
     int device_state_=kDeviceStateListening, listening_mode_=0;
     std::deque<std::function<void()>> jobs;
@@ -80,6 +126,8 @@ struct Application {
         std::string events;
         void PlaySound(int){}
         bool IsAudioProcessorRunning(){return mic;}
+        bool dma_drained=true;
+        bool IsPlaybackOutputDrained(){return dma_drained;}
         bool IsPlaybackIdle(){return frames.empty();}
         bool IsAfeWakeWord(){return true;}
         void EnableVoiceProcessing(bool value){mic=value; events+="mic ";}
@@ -103,6 +151,7 @@ struct Application {
     }
     @members
     void setup(){ @audio }
+    void install_close_callback(){ @close }
     void json(const char* state_value){
         cJSON message{state_value};
         auto root=&message;
@@ -113,6 +162,7 @@ struct Application {
 @cancel
 @reset
 @listen_start
+@music_methods
 int main(){
     Application a;
     a.setup();
@@ -193,6 +243,76 @@ int main(){
     a.json("start"); a.drain();
     a.ResetProtocol(); a.json("stop"); a.drain();
     assert(!a.protocol_ && a.device_state_==kDeviceStateIdle);
+    // A tool can be called mid-utterance. Its pre-existing TTS stop must not
+    // close the channel before the post-tool reply starts.
+    a.protocol_={&proto, [](Protocol*){}};
+    a.network_available_=true;
+    a.listening_mode_=kListeningModeAutoStop;
+    proto.open=true;
+    a.install_close_callback();
+    a.json("start"); a.drain();
+    constexpr auto track="local-track";
+    assert(a.PlayLocalMusic(track,true).find("pending")==0);
+    a.json("stop"); a.drain();
+    a.AdvanceLocalMusic();
+    assert(proto.open);
+    a.json("start"); proto.send(1); a.drain();
+    assert(a.PlayLocalMusic(track,true).find("pending")==0);
+    a.json("stop"); a.drain();
+    a.listening_event();
+    a.AdvanceLocalMusic();
+    assert(proto.open && !sink.mic);
+    q.clear(); sink.dma_drained=false;
+    a.AdvanceLocalMusic(); assert(proto.open);
+    sink.dma_drained=true;
+    const int previous_closes=proto.closes;
+    a.AdvanceLocalMusic(); assert(!proto.open && proto.closes==previous_closes+1);
+    a.json("start"); proto.send(99); a.drain();
+    assert(q.empty());
+    assert(a.LocalMusicStatus()=="starting");
+    auto first_id=a.music_playback_id_;
+    a.notify_player_.output=true;
+    assert(a.PlayLocalMusic(track,true)=="active");
+    a.HandleNotificationFinished(first_id,true);
+    assert(a.LocalMusicStatus()=="idle: completed");
+    a.PlayLocalMusic(track,false); a.AdvanceLocalMusic();
+    a.HandleNotificationFinished(first_id,false);
+    assert(a.LocalMusicStatus()=="starting"); // stale EOF
+    a.HandleNotificationFinished(a.music_playback_id_,false);
+    assert(a.LocalMusicStatus().find("failed")==0);
+    a.PlayLocalMusic(track,false); a.AdvanceLocalMusic();
+    a.notify_player_.worker_running=true;
+    assert(a.StopLocalMusic().find("stopping")==0);
+    assert(a.device_state_==kDeviceStateIdle);
+    assert(a.PlayLocalMusic(track,false).find("busy")==0);
+    a.notify_player_.worker_running=false;
+    assert(a.LocalMusicStatus()=="idle: stopped");
+    ++a.notify_player_.id;
+    a.notify_player_.busy=true; // unrelated notification
+    assert(a.PlayLocalMusic(track,false).find("busy")==0);
+    a.StopLocalMusic(); assert(a.notify_player_.busy);
+    a.notify_player_.busy=false;
+    proto.open=true;
+    a.music_closed_channel_=false;
+    a.device_state_=kDeviceStateListening;
+    a.PlayLocalMusic(track,true); a.StopLocalMusic();
+    a.json("start"); a.drain(); a.json("stop"); a.drain();
+    assert(!a.HasLocalMusic() && proto.open);
+    a.PlayLocalMusic(track,true);
+    now_us+=31000000;
+    a.AdvanceLocalMusic();
+    assert(!a.HasLocalMusic() && a.LocalMusicStatus().find("failed")==0 && proto.open);
+
+    // Manual-stop TTS returns to Idle while the audio channel remains open.
+    a.listening_mode_=kListeningModeManualStop;
+    a.PlayLocalMusic(track,true);
+    a.json("start"); proto.send(9); a.drain(); a.json("stop"); a.drain();
+    assert(a.device_state_==kDeviceStateIdle && proto.open);
+    q.clear(); a.AdvanceLocalMusic(); a.drain();
+    assert(!proto.open && a.LocalMusicStatus()=="starting");
+    now_us+=16000000; a.AdvanceLocalMusic();
+    assert(a.LocalMusicStatus()=="failed: no playback progress");
+
 }
 """
         # In the original implementation the later state event cleared frames
@@ -207,6 +327,13 @@ int main(){
             line for line in header.splitlines()
             if 'tts_' in line or any(name in line for name in (
                 'kTtsStartupFrames', 'BeginTts()', 'ClearTtsBufferLocked()', 'CancelTts()'))))
+        code = code.replace('@music_members', header[header.index('    enum class MusicWait'):
+                                                     header.index('    std::unique_ptr<Ota>')])
+        music = cc[cc.index('std::string Application::PlayLocalMusic'):
+                   cc.index('uint32_t Application::StartNotification')]
+        code = code.replace('@music_methods', music + block(cc, 'void Application::StopNotification(') +
+                            block(cc, 'void Application::HandleNotificationFinished'))
+        code = code.replace('@close', block(cc, 'protocol_->OnAudioChannelClosed(') + ');')
         code = code.replace('@audio', block(cc, 'protocol_->OnIncomingAudio(') + ');')
         tts = block(cc, 'if (strcmp(type->valuestring, "tts")')
         start = 'if (strcmp(state->valuestring, "start")'

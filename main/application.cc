@@ -22,6 +22,11 @@
 
 #define TAG "Application"
 
+namespace {
+constexpr int64_t kMusicRequestTimeoutUs = 30 * 1000000;
+constexpr int64_t kMusicProgressTimeoutUs = 15 * 1000000;
+}  // namespace
+
 Application::Application() : notify_player_(audio_service_) {
     event_group_ = xEventGroupCreate();
 
@@ -170,6 +175,7 @@ void Application::Initialize() {
 
         switch (event) {
             case NetworkEvent::Scanning:
+                network_available_ = false;
                 display->ShowNotification(Lang::Strings::SCANNING_WIFI, 30000);
                 xEventGroupSetBits(event_group_, MAIN_EVENT_NETWORK_DISCONNECTED);
                 break;
@@ -187,6 +193,7 @@ void Application::Initialize() {
                 break;
             }
             case NetworkEvent::Connected: {
+                network_available_ = true;
                 std::string msg = Lang::Strings::CONNECTED_TO;
                 msg += data;
                 display->ShowNotification(msg.c_str(), 30000);
@@ -194,6 +201,7 @@ void Application::Initialize() {
                 break;
             }
             case NetworkEvent::Disconnected:
+                network_available_ = false;
                 xEventGroupSetBits(event_group_, MAIN_EVENT_NETWORK_DISCONNECTED);
                 break;
             case NetworkEvent::WifiConfigModeEnter:
@@ -247,9 +255,10 @@ void Application::Run() {
         auto bits = xEventGroupWaitBits(event_group_, ALL_EVENTS, pdTRUE, pdFALSE, portMAX_DELAY);
 
         if (bits & MAIN_EVENT_ERROR) {
+            ClearPendingMusic("failed: protocol error");
             CancelTts();
             if (GetDeviceState() == kDeviceStateNotifying) {
-                StopNotification();
+                StopNotification("failed: protocol error");
             }
             SetDeviceState(kDeviceStateIdle);
             Alert(Lang::Strings::ERROR, last_error_message_.c_str(), "cancel",
@@ -341,6 +350,9 @@ void Application::Run() {
         if (bits & MAIN_EVENT_STARTUP_HINT_TIMEOUT) {
             HideStartupWakeWordHint();
         }
+        if (MusicPending() || (music_playback_id_ && (bits & MAIN_EVENT_CLOCK_TICK))) {
+            AdvanceLocalMusic();
+        }
         ShowStartupWakeWordHint();
     }
 }
@@ -373,10 +385,11 @@ void Application::HandleNetworkConnectedEvent() {
 }
 
 void Application::HandleNetworkDisconnectedEvent() {
+    ClearPendingMusic("failed: network disconnected");
     // Close current conversation when network disconnected
     auto state = GetDeviceState();
     if (state == kDeviceStateNotifying) {
-        StopNotification();
+        StopNotification("failed: network disconnected");
     }
     if (state == kDeviceStateConnecting || state == kDeviceStateListening ||
         state == kDeviceStateSpeaking) {
@@ -641,6 +654,8 @@ void Application::InitializeProtocol() {
     });
 
     protocol_->OnAudioChannelOpened([this, codec, &board]() {
+        ++channel_epoch_;
+        music_closed_channel_ = false;
         board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
         if (protocol_->server_sample_rate() != codec->output_sample_rate()) {
             ESP_LOGW(TAG,
@@ -650,10 +665,18 @@ void Application::InitializeProtocol() {
         }
     });
 
-    protocol_->OnAudioChannelClosed([this, &board]() {
+    protocol_->OnAudioChannelClosed([this]() {
+        const auto epoch = channel_epoch_.load();
         CancelTts();
-        board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
-        Schedule([this]() {
+        Schedule([this, epoch]() {
+            if (epoch != channel_epoch_ || GetDeviceState() == kDeviceStateNotifying ||
+                (music_closed_channel_ && GetDeviceState() == kDeviceStateConnecting)) {
+                return;
+            }
+            if (music_wait_ == MusicWait::ReplyStart || music_wait_ == MusicWait::ReplyStop) {
+                ClearPendingMusic("failed: channel closed before reply finished");
+            }
+            Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
             auto display = Board::GetInstance().GetDisplay();
             display->SetChatMessage("system", "");
             SetDeviceState(kDeviceStateIdle);
@@ -719,6 +742,9 @@ void Application::InitializeProtocol() {
                     if (state == kDeviceStateSpeaking ||
                         ((state == kDeviceStateIdle || state == kDeviceStateListening) &&
                          SetDeviceState(kDeviceStateSpeaking))) {
+                        if (music_wait_ == MusicWait::ReplyStart || MusicHoldsListening()) {
+                            music_wait_ = MusicWait::ReplyStop;
+                        }
                         aborted_ = false;
                         // A short reply can reach Listening before the state event runs.
                         // Gate the microphone before releasing any audio to the decoder.
@@ -757,6 +783,10 @@ void Application::InitializeProtocol() {
                         tts_accepting_ = false;
                     }
                     if (GetDeviceState() == kDeviceStateSpeaking) {
+                        if (music_wait_ == MusicWait::ReplyStop) {
+                            ESP_LOGI(TAG, "Music: TTS reply finished");
+                            music_wait_ = MusicWait::Drain;
+                        }
                         if (listening_mode_ == kListeningModeManualStop) {
                             SetDeviceState(kDeviceStateIdle);
                         } else {
@@ -773,8 +803,16 @@ void Application::InitializeProtocol() {
                         glyphs.clear();
                     }
                     ESP_LOGI(TAG, "<< %s", text->valuestring);
-                    Schedule([display, message = std::string(text->valuestring),
+                    Schedule([this, display, message = std::string(text->valuestring),
                               glyphs = std::move(glyphs), bpp]() {
+                        if (music_closed_channel_) {
+                            return;
+                        }
+                        // The reply may share a TTS stream with speech before the tool call.
+                        if (music_wait_ == MusicWait::ReplyStart &&
+                            GetDeviceState() == kDeviceStateSpeaking) {
+                            music_wait_ = MusicWait::ReplyStop;
+                        }
                         display->AddTextGlyphs(glyphs, bpp);
                         display->SetChatMessage("assistant", message.c_str());
                     });
@@ -905,6 +943,7 @@ void Application::StartListening() { xEventGroupSetBits(event_group_, MAIN_EVENT
 void Application::StopListening() { xEventGroupSetBits(event_group_, MAIN_EVENT_STOP_LISTENING); }
 
 void Application::HandleToggleChatEvent() {
+    ClearPendingMusic("idle: interrupted");
     auto state = GetDeviceState();
 
     if (state == kDeviceStateNotifying) {
@@ -967,6 +1006,7 @@ void Application::ContinueOpenAudioChannel(ListeningMode mode) {
 }
 
 void Application::HandleStartListeningEvent() {
+    ClearPendingMusic("idle: interrupted");
     auto state = GetDeviceState();
 
     if (state == kDeviceStateNotifying) {
@@ -1002,6 +1042,7 @@ void Application::HandleStartListeningEvent() {
 }
 
 void Application::HandleStopListeningEvent() {
+    ClearPendingMusic("idle: interrupted");
     auto state = GetDeviceState();
 
     if (state == kDeviceStateNotifying) {
@@ -1103,9 +1144,9 @@ void Application::StopAudioTesting() {
     audio_testing_start_ms_ = 0;
     audio_testing_replaying_ =
         (audio_testing_replaying_ || recording_started) && !audio_service_.IsPlaybackIdle();
-    Board::GetInstance().GetDisplay()->SetStatus(
-        audio_testing_replaying_ ? Lang::Strings::AUDIO_TEST_PLAYBACK
-                                 : Lang::Strings::WIFI_CONFIG_MODE);
+    Board::GetInstance().GetDisplay()->SetStatus(audio_testing_replaying_
+                                                     ? Lang::Strings::AUDIO_TEST_PLAYBACK
+                                                     : Lang::Strings::WIFI_CONFIG_MODE);
 }
 
 void Application::OnAudioTestingTick(uint32_t session) {
@@ -1133,6 +1174,7 @@ void Application::OnAudioTestingTick(uint32_t session) {
 }
 
 void Application::HandleWakeWordDetectedEvent() {
+    ClearPendingMusic("idle: interrupted");
     if (!protocol_) {
         return;
     }
@@ -1170,6 +1212,7 @@ void Application::HandleWakeWordDetectedEvent() {
 }
 
 void Application::BeginWakeWordInvoke(const std::string& wake_word) {
+    ClearPendingMusic("idle: interrupted");
     // Must run in the main task with the device in idle state
     audio_service_.EncodeWakeWord();
 
@@ -1266,6 +1309,9 @@ void Application::HandleStateChangedEvent() {
             display->SetStatus(Lang::Strings::LISTENING);
             display->SetEmotion("neutral");
 
+            if (MusicHoldsListening()) {
+                break;
+            }
             // Make sure the audio processor is running
             if (play_popup_on_listening_ || !audio_service_.IsAudioProcessorRunning()) {
                 // For auto mode, wait for the playback queue to drain before enabling
@@ -1386,6 +1432,10 @@ void Application::StartListeningAudio() {
         return;
     }
 
+    if (MusicHoldsListening()) {
+        return;
+    }
+
     // Send the start listening command
     protocol_->SendStartListening(listening_mode_);
     audio_service_.EnableVoiceProcessing(true);
@@ -1409,11 +1459,138 @@ void Application::ConfigureWakeWordForListening() {
 #endif
 }
 
-void Application::StartNotification(std::string audio_url, std::vector<NotifySubtitle> subtitles) {
-    if (GetDeviceState() != kDeviceStateIdle || notify_player_.IsBusy()) {
-        ESP_LOGW(TAG, "Ignoring notify message while device is busy");
+std::string Application::PlayLocalMusic(const char* track_url, bool voice_request) {
+    if (HasLocalMusic()) {
+        return LocalMusicStatus();
+    }
+    const auto state = GetDeviceState();
+    if (!network_available_ || !protocol_) {
+        return "unavailable: network offline";
+    }
+    if (notify_player_.IsBusy() || (state != kDeviceStateIdle && state != kDeviceStateSpeaking &&
+                                    state != kDeviceStateListening)) {
+        return "busy: device or notification worker in use";
+    }
+    const bool await_reply =
+        voice_request && (state != kDeviceStateIdle || protocol_->IsAudioChannelOpened());
+    music_wait_ = await_reply ? MusicWait::ReplyStart : MusicWait::Drain;
+    music_url_ = track_url;
+    music_deadline_us_ = esp_timer_get_time() + kMusicRequestTimeoutUs;
+    ESP_LOGI(TAG, "Music request queued | voice=%d | await_reply=%d", voice_request, await_reply);
+    return LocalMusicStatus();
+}
+
+bool Application::MusicHoldsListening() const {
+    return music_wait_ == MusicWait::Drain || music_wait_ == MusicWait::ChannelClose;
+}
+
+void Application::ClearPendingMusic(const char* result) {
+    if (!MusicPending()) {
         return;
     }
+    if (MusicHoldsListening() && GetDeviceState() == kDeviceStateListening) {
+        xEventGroupSetBits(event_group_, MAIN_EVENT_STATE_CHANGED);
+    }
+    music_wait_ = MusicWait::None;
+    music_url_ = nullptr;
+    music_result_ = result;
+}
+
+std::string Application::LocalMusicStatus() const {
+    if (MusicPending()) {
+        return MusicHoldsListening() ? "pending: waiting for output drain and session close"
+                                     : "pending: waiting for spoken acknowledgement";
+    }
+    if (music_playback_id_) {
+        return notify_player_.OutputPosition(music_playback_id_) ? "active" : "starting";
+    }
+    if (music_stopped_id_ && notify_player_.IsBusy(music_stopped_id_)) {
+        return "stopping: worker is finishing";
+    }
+    return music_result_;
+}
+
+std::string Application::StopLocalMusic() {
+    if (!HasLocalMusic()) {
+        if (music_stopped_id_ && notify_player_.IsBusy(music_stopped_id_)) {
+            return LocalMusicStatus();
+        }
+        return "idle: no local music request";
+    }
+    ClearPendingMusic("idle: cancelled");
+    if (music_playback_id_ && notification_playback_id_ == music_playback_id_) {
+        StopNotification();
+    }
+    return LocalMusicStatus();
+}
+
+void Application::AdvanceLocalMusic() {
+    const auto now = esp_timer_get_time();
+    if (music_playback_id_) {
+        const auto position = notify_player_.OutputPosition(music_playback_id_);
+        if (position != music_last_position_) {
+            music_last_position_ = position;
+            music_deadline_us_ = now + kMusicProgressTimeoutUs;
+        } else if (now >= music_deadline_us_) {
+            StopNotification("failed: no playback progress");
+        }
+        return;
+    }
+    if (now >= music_deadline_us_) {
+        ClearPendingMusic("failed: timed out waiting for conversation");
+        return;
+    }
+    const auto state = GetDeviceState();
+    if (!protocol_ || notify_player_.IsBusy() ||
+        (state != kDeviceStateIdle && state != kDeviceStateListening &&
+         state != kDeviceStateSpeaking)) {
+        ClearPendingMusic("failed: device busy");
+        return;
+    }
+    if (!MusicHoldsListening() || state == kDeviceStateSpeaking ||
+        !audio_service_.IsPlaybackIdle() || !audio_service_.IsPlaybackOutputDrained()) {
+        return;
+    }
+    {
+        // Serialize the handover with incoming TTS starts, including a start whose
+        // main-task callback hasn't run yet. A new channel enables TTS again.
+        std::lock_guard<std::mutex> lock(tts_buffer_mutex_);
+        if (tts_start_pending_ || tts_accepting_) {
+            return;
+        }
+        music_closed_channel_ = true;
+    }
+    if (protocol_->IsAudioChannelOpened()) {
+        if (music_wait_ != MusicWait::ChannelClose) {
+            music_wait_ = MusicWait::ChannelClose;
+            ESP_LOGI(TAG, "Music: closing conversation channel");
+            protocol_->CloseAudioChannel();
+        }
+        if (protocol_->IsAudioChannelOpened()) {
+            return;
+        }
+    }
+    // Some transports don't emit a close event for a locally closed channel.
+    if (state != kDeviceStateIdle && !SetDeviceState(kDeviceStateIdle)) {
+        ClearPendingMusic("failed: session did not reach idle");
+        return;
+    }
+    auto url = music_url_;
+    ClearPendingMusic("failed: player could not start");
+    music_last_position_.reset();
+    ESP_LOGI(TAG, "Music: starting playback from %s", url);
+    music_playback_id_ = StartNotification(url, {});
+    ESP_LOGI(TAG, "Music: playback ID = %lu", static_cast<unsigned long>(music_playback_id_));
+    music_deadline_us_ = now + kMusicProgressTimeoutUs;
+}
+
+uint32_t Application::StartNotification(std::string audio_url,
+                                        std::vector<NotifySubtitle> subtitles) {
+    if (GetDeviceState() != kDeviceStateIdle || notify_player_.IsBusy()) {
+        ESP_LOGW(TAG, "Ignoring notify message while device is busy");
+        return 0;
+    }
+    ClearPendingMusic("idle: interrupted by notification");
 
     auto& board = Board::GetInstance();
     board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
@@ -1426,7 +1603,7 @@ void Application::StartNotification(std::string audio_url, std::vector<NotifySub
 
     if (!SetDeviceState(kDeviceStateNotifying)) {
         board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
-        return;
+        return 0;
     }
 
     audio_service_.ResetDecoder();
@@ -1452,10 +1629,17 @@ void Application::StartNotification(std::string audio_url, std::vector<NotifySub
     if (!started) {
         ESP_LOGE(TAG, "Failed to start notification playback");
         StopNotification();
+        return 0;
     }
+    return playback_id;
 }
 
-void Application::StopNotification() {
+void Application::StopNotification(const char* music_result) {
+    if (music_playback_id_) {
+        music_stopped_id_ = music_playback_id_;
+        music_playback_id_ = 0;
+        music_result_ = music_result;
+    }
     notify_player_.Stop();
     audio_service_.ResetDecoder();
     auto& board = Board::GetInstance();
@@ -1472,7 +1656,8 @@ void Application::HandleNotificationFinished(uint32_t playback_id, bool success)
     }
     ESP_LOGI(TAG, "Notification playback %lu %s", static_cast<unsigned long>(playback_id),
              success ? "completed" : "failed");
-    StopNotification();
+    const bool completed = success && notify_player_.OutputPosition(playback_id).has_value();
+    StopNotification(completed ? "idle: completed" : "failed: stream or decode error");
 }
 
 void Application::Schedule(std::function<void()>&& callback) {
@@ -1485,6 +1670,9 @@ void Application::Schedule(std::function<void()>&& callback) {
 
 uint32_t Application::BeginTts() {
     std::lock_guard<std::mutex> lock(tts_buffer_mutex_);
+    if (music_closed_channel_) {
+        return tts_epoch_;
+    }
     ClearTtsBufferLocked();
     tts_accepting_ = false;
     tts_start_pending_ = true;
@@ -1605,10 +1793,9 @@ void Application::AddVoiceCommand(VoiceCommand command) {
     }
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        auto it = std::find_if(voice_commands_.begin(), voice_commands_.end(),
-                               [&](const VoiceCommand& existing) {
-                                   return existing.name == command.name;
-                               });
+        auto it = std::find_if(
+            voice_commands_.begin(), voice_commands_.end(),
+            [&](const VoiceCommand& existing) { return existing.name == command.name; });
         if (it != voice_commands_.end()) {
             *it = std::move(command);
         } else {
@@ -1622,9 +1809,8 @@ void Application::RemoveVoiceCommand(const std::string& name) {
     bool removed = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        auto count = std::erase_if(voice_commands_, [&](const VoiceCommand& existing) {
-            return existing.name == name;
-        });
+        auto count = std::erase_if(
+            voice_commands_, [&](const VoiceCommand& existing) { return existing.name == name; });
         removed = count > 0;
     }
     if (removed) {
@@ -1718,7 +1904,7 @@ void Application::WakeWordInvoke(const std::string& wake_word) {
 }
 
 bool Application::CanEnterSleepMode() {
-    if (GetDeviceState() != kDeviceStateIdle) {
+    if (MusicPending() || GetDeviceState() != kDeviceStateIdle) {
         return false;
     }
 
@@ -1781,6 +1967,7 @@ void Application::PlaySound(const std::string_view& sound) { audio_service_.Play
 
 void Application::ResetProtocol() {
     Schedule([this]() {
+        ClearPendingMusic("failed: protocol reset");
         if (GetDeviceState() == kDeviceStateNotifying) {
             StopNotification();
         }

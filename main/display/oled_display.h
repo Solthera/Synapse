@@ -2,6 +2,7 @@
 #define OLED_DISPLAY_H
 
 #include "lvgl_display.h"
+#include "robot_face.h"
 
 #include <esp_lcd_panel_io.h>
 #include <esp_lcd_panel_ops.h>
@@ -24,6 +25,19 @@ private:
     virtual bool Lock(int timeout_ms = 0) override;
     virtual void Unlock() override;
 
+    // ADAPTIVE_OLED_FACE_V1: only created for the custom SPI board.
+    RobotFace robot_face_;
+    RobotFace::Mode face_mode_ = RobotFace::Mode::Busy;
+    RobotFace::Emotion face_emotion_ = RobotFace::Emotion::Neutral;
+    lv_obj_t* clock_label_ = nullptr;
+    lv_timer_t* face_timer_ = nullptr;
+    int face_height_ = -1;
+    int face_clock_minute_ = -1;
+    bool face_has_user_text_ = false;
+    uint32_t face_user_text_tick_ = 0;
+    void SetupAdaptiveUI();
+    void UpdateAdaptiveFace();
+
     void SetupUI_128x64();
     void SetupUI_128x32();
 
@@ -33,6 +47,7 @@ public:
     ~OledDisplay();
 
     virtual void SetupUI() override;
+    void SetStatus(const char* status) override;
     virtual void SetChatMessage(const char* role, const char* content) override;
     virtual void RemoveChatMessage(const char* role, const char* content) override;
     virtual bool SetEmotion(const char* emotion) override;

@@ -408,6 +408,7 @@ class StartupWakeWordHintTests(unittest.TestCase):
                 lv_obj_t* emoji_label_ = nullptr;
                 lv_obj_t* emoji_image_ = nullptr;
                 bool emotion_uses_image_ = false;
+                bool face_has_user_text_ = false;
                 std::unique_ptr<LvglGif> gif_controller_;
                 void ShowEmotion();
                 void RemoveChatMessage(const char* role, const char* content);
@@ -490,6 +491,31 @@ class StartupWakeWordHintTests(unittest.TestCase):
                 signature = "void " + ("OledDisplay" if name == "oled" else "LcdDisplay") + "::RemoveChatMessage("
                 method = definition(source, signature, occurrence)
                 method = method.replace("OledDisplay::", "TestDisplay::").replace("LcdDisplay::", "TestDisplay::")
+
                 if name == "wechat_lcd":
                     method += definition(source, "void LcdDisplay::ShowEmotion()").replace("LcdDisplay::", "TestDisplay::")
-                self.compile_and_run(textwrap.dedent(platform) + method + textwrap.dedent(checks))
+
+                if name == "oled":
+                    checks = checks.replace(
+                        'label.text = "New reply";',
+                        'label.text = "New reply";\n'
+                        'display.face_has_user_text_ = true;'
+                    )
+
+                    checks = checks.replace(
+                        'assert(label.text == "New reply");',
+                        'assert(label.text == "New reply");\n'
+                        'assert(display.face_has_user_text_);'
+                    )
+
+                    checks = checks.replace(
+                        'assert(label.text.empty());',
+                        'assert(label.text.empty());\n'
+                        'assert(!display.face_has_user_text_);'
+                    )
+
+                self.compile_and_run(
+                    textwrap.dedent(platform)
+                    + method
+                    + textwrap.dedent(checks)
+                )

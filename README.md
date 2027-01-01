@@ -207,3 +207,21 @@ If XiaoZhi is helpful to you, feel free to click Star at the top right of this p
    <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=78/xiaozhi-esp32&type=Date" />
  </picture>
 </a>
+
+## Credits & Acknowledgements
+
+JARVIS is a customized ESP32-S3 AI voice assistant built upon the open-source [Xiaozhi ESP32](https://github.com/78/xiaozhi-esp32) project.
+
+This project extends the original firmware with:
+
+- Custom ESP32-S3 hardware configuration
+- Personalized wake word
+- Adaptive OLED robot face and conversation interface
+- External MCP integration
+- Web search capabilities through LangSearch
+- Voice-controlled local music playback
+- Custom audio playback orchestration
+
+The original Xiaozhi ESP32 firmware is licensed under the MIT License. All original copyright and license notices are retained.
+
+Special thanks to the Xiaozhi development team and open-source contributors.
